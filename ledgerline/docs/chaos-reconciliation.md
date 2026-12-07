@@ -1,6 +1,6 @@
 # Reconciliation report
 
-Generated at 2026-12-07T18:51:40.946Z by `npm run reconcile` (ledger vs external provider feed).
+Generated at 2026-12-07T19:00:47.487Z by `npm run reconcile` (ledger vs external provider feed).
 
 | Check | Count |
 | --- | --- |
