@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.local
+.env.*.local
+# Local PostgreSQL data directory used by `npm run db:local` (no Docker required)
+.pgdata/
+# Runtime artefacts
+logs/
+*.log
+reports/*.json
+reports/*.md
+.DS_Store

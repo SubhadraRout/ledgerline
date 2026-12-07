@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:16.6-bookworm
+    container_name: ledgerline-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ledgerline
+      # Deterministic collation so ORDER BY text is stable across machines.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "5432:5432"
+    volumes:
+      - ledgerline-pgdata:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ledgerline"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    # Durable defaults: fsync stays on so this measures the same write path a
+    # production payments ledger would use.
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+
+volumes:
+  ledgerline-pgdata:

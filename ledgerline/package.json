@@ -1,0 +1,47 @@
+{
+  "name": "ledgerline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ledgerline - an idempotent double-entry payments ledger API",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/src/server.js",
+    "dev": "tsx watch src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "db:local": "node scripts/local-pg.mjs",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:migrate": "tsx src/cli/migrate.ts",
+    "db:seed": "tsx src/cli/seed.ts",
+    "db:reset": "tsx src/cli/reset.ts",
+    "idempotency:cleanup": "tsx src/cli/cleanup-idempotency.ts",
+    "outbox:dispatch": "tsx src/cli/dispatch-outbox.ts",
+    "reconcile": "tsx src/cli/reconcile.ts",
+    "benchmark": "node scripts/benchmark.mjs",
+    "chaos:receiver": "tsx scripts/chaos-receiver.ts",
+    "chaos:webhooks": "tsx scripts/webhook-chaos.ts"
+  },
+  "dependencies": {
+    "fastify": "5.12.8",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/pg": "8.23.1",
+    "@vitest/coverage-v8": "5.1.2",
+    "autocannon": "9.0.0",
+    "embedded-postgres": "16.16.0-beta.19",
+    "eslint": "10.16.0",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}
