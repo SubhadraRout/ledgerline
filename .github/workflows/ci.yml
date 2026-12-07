@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths:
+      - 'ledgerline/**'
+      - '.github/workflows/ci.yml'
   pull_request:
+    paths:
+      - 'ledgerline/**'
+      - '.github/workflows/ci.yml'
 
 permissions:
   contents: read
@@ -11,6 +17,14 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+# The project lives in ledgerline/, so every run step executes there. Steps
+# that use an action (setup-node, upload-artifact) need workspace-relative
+# paths instead, which is why cache-dependency-path and the artifact path
+# include the directory prefix.
+defaults:
+  run:
+    working-directory: ledgerline
 
 jobs:
   test:
@@ -46,6 +60,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+          cache-dependency-path: ledgerline/package-lock.json
 
       - name: Install dependencies
         run: npm ci
@@ -57,7 +72,7 @@ jobs:
         run: npm run typecheck
 
       - name: Create test database
-        run: PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres -c 'CREATE DATABASE ledgerline_test'
+        run: node scripts/create-test-db.mjs
 
       - name: Apply migrations
         run: npm run db:migrate
@@ -73,5 +88,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coverage
-          path: coverage/
+          path: ledgerline/coverage/
           retention-days: 7

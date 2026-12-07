@@ -100,6 +100,8 @@ export interface DispatchOptions {
   maxBackoffMs?: number;
   /** Restrict delivery to the events of one aggregate (used by the chaos script and tests). */
   aggregateId?: string;
+  /** Restrict delivery to specific event ids; takes precedence alongside aggregateId. */
+  eventIds?: string[];
   now?: () => number;
 }
 
@@ -126,6 +128,7 @@ export async function dispatchDueEvents(
   const sleep = options.sleep ?? defaultSleep;
   const maxDurationMs = options.maxDurationMs ?? 60_000;
   const aggregateId = options.aggregateId ?? null;
+  const eventIds = options.eventIds && options.eventIds.length > 0 ? options.eventIds : null;
   const now = options.now ?? Date.now;
 
   const summary: DispatchSummary = {
@@ -154,21 +157,23 @@ export async function dispatchDueEvents(
               AND available_at <= now()
               AND attempts < $1
               AND ($4::uuid IS NULL OR aggregate_id = $4)
+              AND ($5::uuid[] IS NULL OR event_id = ANY($5::uuid[]))
             ORDER BY id
             LIMIT $2
             FOR UPDATE SKIP LOCKED
          ) due
         WHERE o.id = due.id
         RETURNING o.id::text AS outbox_id, o.event_id, o.event_type, o.payload, o.attempts`,
-      [maxAttempts, batchSize, leaseSeconds, aggregateId],
+      [maxAttempts, batchSize, leaseSeconds, aggregateId, eventIds],
     );
 
     if (claim.rows.length === 0) {
       const { rows } = await pool.query<{ pending: string }>(
         `SELECT count(*)::text AS pending FROM outbox_events
           WHERE delivered_at IS NULL AND attempts < $1
-            AND ($2::uuid IS NULL OR aggregate_id = $2)`,
-        [maxAttempts, aggregateId],
+            AND ($2::uuid IS NULL OR aggregate_id = $2)
+            AND ($3::uuid[] IS NULL OR event_id = ANY($3::uuid[]))`,
+        [maxAttempts, aggregateId, eventIds],
       );
       if (Number(rows[0]?.pending ?? '0') === 0) break;
       await sleep(25);

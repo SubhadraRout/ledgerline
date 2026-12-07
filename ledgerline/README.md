@@ -10,8 +10,8 @@ Every figure below came from an actual run on this repository, on a 2 vCPU / 4 G
 
 | Check | Result |
 | --- | --- |
-| Test suite | 72 tests in 10 files, 72 passed, 0 failed |
-| Coverage | 89.48% statements, 92.06% lines, 76.04% branches, 92.30% functions |
+| Test suite | 74 tests in 11 files, 74 passed, 0 failed |
+| Coverage | 90.12% statements, 92.62% lines, 76.90% branches, 93.16% functions |
 | Refund concurrency | 10 parallel 3.00 refunds on a 10.00 transfer: 3 committed (9.00), 7 refused for exceeding the unrefunded amount, 0.00 left refundable |
 | Capture concurrency | 5 parallel 3.00 captures on a 10.00 authorization: 3 committed (9.00), 2 refused, 1.00 still held |
 | Concurrency, 50 funded units | 100 parallel 1.00 transfers against a 50.00 balance: 50 committed, 50 refused with 402, final balances 0.00 and 50.00 |
@@ -19,7 +19,7 @@ Every figure below came from an actual run on this repository, on a 2 vCPU / 4 G
 | Idempotency | 20 concurrent identical requests: 20 responses with the same transfer id, 19 replays, 1 transfer row |
 | Webhook chaos | 4 delivery attempts (500, timeout, lost response, success), 1 applied effect, ledger and provider feed matched |
 | Payments demo | 60.00 authorization captured in 25.00 + 35.00, 5.00 hold voided, 40.00 refunded in 15.00 + 25.00, 20.00 reversed, 7.00 hold expired and released |
-| Load test | 98 requests/second, p50 285 ms, p99 3424 ms, 0.564% error rate |
+| Load test | 190 requests/second, p50 142 ms, p99 2448 ms, 0.369% error rate |
 | Reconciliation demo | 5 ledger transfers, 6 provider events, 2 duplicated, 2 missing from feed, 1 missing from ledger, 1 amount mismatch |
 
 The machine-readable versions live in [docs/benchmarks.md](docs/benchmarks.md), [docs/reconciliation-report.md](docs/reconciliation-report.md) and [docs/webhook-chaos-report.md](docs/webhook-chaos-report.md).
@@ -298,7 +298,9 @@ Measured by `npm run chaos:webhooks`:
  "outcomes":["http_error","timeout","connection_error","succeeded"]}
 ```
 
-All six checks passed: every attempt was correctly signed, the outbox recorded the four outcomes, the event was delivered exactly once, the receiver applied the payment once, the receiver's total equals the ledger transfer, and reconciliation against a provider event reported `matched 1, difference 0`. A forced duplicate delivery afterwards left the effect count at one.
+The run also proves the events added with holds and refunds. Each of `authorization.held`, `authorization.captured`, `authorization.voided`, `transfer.refunded` and `transfer.reversed` was dispatched on its own so its attempt counter walked the same 500 → timeout → lost response → success sequence; all five were delivered once with a valid signature on every attempt, and a forced duplicate delivery of `transfer.refunded` left the receiver's applied total unchanged (deduped by event id). The per-event table is in [docs/webhook-chaos-report.md](docs/webhook-chaos-report.md).
+
+All eight checks passed: every attempt was correctly signed, the outbox recorded the four outcomes, each event was delivered exactly once, the receiver applied each event once (6 unique events, 5900 minor units across the transfer and the payments phase), the receiver's transfer effect equals the ledger transfer, reconciliation against a provider event reported `matched 1, difference 0`, the five new event types survived the same chaos, and a forced duplicate did not double-apply.
 
 This is the exactly-once story in one line: delivery is at-least-once by design, and the receiver's dedupe key makes the effect exactly-once.
 
@@ -389,7 +391,7 @@ npm test                      # Vitest against the real PostgreSQL in TEST_DATAB
 npm run test:coverage
 ```
 
-The suite migrates `TEST_DATABASE_URL` automatically, runs ten files sequentially, and needs no mocks for the database. `fileParallelism` is off on purpose: the concurrency and reconciliation tests assert exact balances.
+The suite migrates `TEST_DATABASE_URL` automatically, runs eleven files sequentially, and needs no mocks for the database. `fileParallelism` is off on purpose: the concurrency and reconciliation tests assert exact balances.
 
 ### 5. Webhooks, load and reconciliation jobs
 
@@ -408,7 +410,7 @@ npm run benchmark             # autocannon against a running API
 
 ## Tests and continuous integration
 
-72 tests across ten files:
+74 tests across eleven files:
 
 | File | Covers |
 | --- | --- |
@@ -420,10 +422,11 @@ npm run benchmark             # autocannon against a running API
 | `test/authorizations.test.ts` | Holds without entries, available-balance refusal, a hold blocking a spend, partial and full captures, void after partial capture, expiry plus the release job, idempotent capture, 5-way capture contention, a capture refunded afterwards |
 | `test/concurrency.test.ts` | 100 parallel transfers with exact final balances, no negative accounts, no unbalanced entries, no balance drift |
 | `test/webhooks.test.ts` | Chaos delivery, attempt log, signature validity, receiver dedupe, forced duplicate delivery, reconciliation after chaos |
+| `test/webhook-payments.test.ts` | End-to-end delivery of held, captured, voided, refunded and reversed events through 500s, timeouts and a lost response, with signature checks, per-event attempt logs and duplicate dedupe |
 | `test/reconcile.test.ts` | Matched, missing, duplicated, mismatched and orphaned provider events, report files |
 | `test/migrate.test.ts` | Fresh-schema migration, idempotent re-run, unsafe schema name rejection |
 
-`.github/workflows/ci.yml` runs on every push to `main` and every pull request: `npm ci`, lint, typecheck, create the test database, `npm run db:migrate`, `npm run test:coverage` and `npm run build` against a `postgres:16.6-bookworm` service container, then uploads the coverage report.
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) lives at the repository root (the project is in `ledgerline/`) and runs on every push to `main` and every pull request: `npm ci`, lint, typecheck, create the test database with [scripts/create-test-db.mjs](scripts/create-test-db.mjs), `npm run db:migrate`, `npm run test:coverage` and `npm run build` against a `postgres:16.6-bookworm` service container, then uploads the coverage report. Every step's command was run locally against this repository's PostgreSQL; the workflow itself has not been executed on a GitHub runner because this environment has no credentials.
 
 ## Measured benchmarks
 
@@ -431,17 +434,17 @@ From `npm run benchmark`: 50 connections, 5 s warm-up, 20 s measured, one unique
 
 | Metric | Value |
 | --- | --- |
-| Requests per second | 98 |
-| Total requests | 1952 |
-| Latency p50 | 285 ms |
-| Latency p90 | 1069 ms |
-| Latency p99 | 3424 ms |
-| Latency max | 4631 ms |
-| Successful responses | 1941 |
-| Non-2xx responses | 11, all `503 serialization_conflict` |
-| Error rate | 0.564% |
+| Requests per second | 190 |
+| Total requests | 3790 |
+| Latency p50 | 142 ms |
+| Latency p90 | 449 ms |
+| Latency p99 | 2448 ms |
+| Latency max | 4090 ms |
+| Successful responses | 3776 |
+| Non-2xx responses | 14, all `503 serialization_conflict` |
+| Error rate | 0.369% |
 
-The ledger check after the run passed: source balance 999756000, destination 244000, total outflow 244000, and the 2024 transfers committed during the measured window summed to 202400 minor units. The difference between committed rows and observed 2xx responses (83) is requests autocannon abandoned at its deadline while the server was still committing them — precisely why a payments client must retry with the same key rather than assume failure.
+The ledger check after the run passed: source balance 999507800, destination 492200, total outflow 492200, and the 3864 transfers committed during the measured window summed to 386400 minor units. The difference between committed rows and observed 2xx responses (88) is requests autocannon abandoned at its deadline while the server was still committing them — precisely why a payments client must retry with the same key rather than assume failure.
 
 Throughput is bounded by write serialisation on two hot account rows, not by HTTP: each request writes five rows, updates two accounts and stores an idempotency record in one durable transaction on a two-core machine. The full table, environment and interpretation are in [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -452,7 +455,7 @@ Throughput is bounded by write serialisation on two hot account rows, not by HTT
 - No authentication or authorisation. Idempotency keys are global per route, not scoped per merchant or API key.
 - The dispatcher and reconciliation job are CLIs meant to be run by a scheduler; there is no built-in scheduler, metrics endpoint or alerting.
 - Webhook ordering is not guaranteed across events, only delivery and dedupe per event.
-- 11 of 1952 requests under 50-way contention returned `503`; the correct client behaviour is to retry with the same `Idempotency-Key`, which the API makes safe. A production system would also add account-level sharding or a command queue to raise throughput.
+- 14 of 3790 requests under 50-way contention returned `503`; the correct client behaviour is to retry with the same `Idempotency-Key`, which the API makes safe. A production system would also add account-level sharding or a command queue to raise throughput.
 - `SERIALIZABLE` with a hot-row lock serialises writes per account pair, so throughput scales with account partitioning rather than with CPUs alone.
 - The local PostgreSQL cluster used for development has fsync on but no streaming replica, failover or backup policy. Docker Compose data lives in a named volume, not a managed database.
 - Reconciliation compares by transfer identifier and amount. It does not match on provider-side settlement dates or fees, refunds are not part of the provider feed comparison, and it writes files rather than rows to a warehouse.

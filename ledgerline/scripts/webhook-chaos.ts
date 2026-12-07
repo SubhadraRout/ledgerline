@@ -101,6 +101,181 @@ try {
   check('receiver effect equals the ledger transfer', receiver.totalEffectsMinor === amountMinor, `${receiver.totalEffectsMinor} minor units`);
   check('ledger reconciles against the provider feed', report.ok && report.totals.matched === 1, `matched=${report.totals.matched} difference=${report.totals.difference_minor}`);
 
+  // -------------------------------------------------------------------------
+  // Phase 2: the events added with holds, captures, refunds and reversals.
+  // Each event is dispatched on its own so the receiver's attempt counter walks
+  // the full 500 -> timeout -> lost response -> success sequence per event.
+  // -------------------------------------------------------------------------
+  async function createAccount(code: string): Promise<{ id: string }> {
+    const response = await fetch(`${baseUrl}/v1/accounts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, currency: 'USD' }),
+    });
+    const body = (await response.json()) as { id: string };
+    if (response.status !== 201) throw new Error(`account create failed: ${JSON.stringify(body)}`);
+    return body;
+  }
+
+  async function post(path: string, key: string, body?: unknown): Promise<Record<string, unknown>> {
+    const headers: Record<string, string> = { 'idempotency-key': `${key}_${runId}` };
+    // An empty body with a JSON content-type is rejected by Fastify, so only
+    // advertise JSON when there is something to send (void and reversal take no
+    // body).
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const response = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const parsed = (await response.json()) as Record<string, unknown>;
+    if (response.status >= 300) throw new Error(`${path} failed: ${JSON.stringify(parsed)}`);
+    return parsed;
+  }
+
+  const payerCode = `chaos_payer_${runId}`;
+  const merchantCode = `chaos_merchant_${runId}`;
+  const payer = await createAccount(payerCode);
+  const merchant = await createAccount(merchantCode);
+  await fundAccount(pool, { code: payerCode, amountMinor: parseMajorToMinor('50.00', 'USD'), currency: 'USD' });
+
+  const authorization = await post('/v1/authorizations', 'chaos_auth', {
+    account_id: payer.id,
+    merchant_account_id: merchant.id,
+    amount_minor: 3000,
+    currency: 'USD',
+    description: 'chaos hold',
+  });
+  const authorizationId = String(authorization.id);
+  await post(`/v1/authorizations/${authorizationId}/captures`, 'chaos_capture', { amount_minor: 1000 });
+  await post(`/v1/authorizations/${authorizationId}/void`, 'chaos_void');
+
+  const refundedTransfer = await post('/v1/transfers', 'chaos_refund_tr', {
+    from_account_id: payer.id,
+    to_account_id: merchant.id,
+    amount_minor: 1000,
+    currency: 'USD',
+  });
+  const refundedTransferId = String(refundedTransfer.id);
+  await post(`/v1/transfers/${refundedTransferId}/refunds`, 'chaos_refund', {
+    amount_minor: 400,
+    reason: 'chaos refund',
+  });
+
+  const reversedTransfer = await post('/v1/transfers', 'chaos_reversal_tr', {
+    from_account_id: payer.id,
+    to_account_id: merchant.id,
+    amount_minor: 500,
+    currency: 'USD',
+  });
+  const reversedTransferId = String(reversedTransfer.id);
+  await post(`/v1/transfers/${reversedTransferId}/reversal`, 'chaos_reversal');
+
+  interface PaymentEventResult {
+    event_type: string;
+    event_id: string;
+    attempt_numbers: number[];
+    outcomes: string[];
+    http_statuses: (number | null)[];
+    signature_valid: boolean;
+    delivered: boolean;
+    effect_minor: number | null;
+  }
+
+  const targets = [
+    { type: 'authorization.held', aggregateId: authorizationId },
+    { type: 'authorization.captured', aggregateId: authorizationId },
+    { type: 'authorization.voided', aggregateId: authorizationId },
+    { type: 'transfer.refunded', aggregateId: refundedTransferId },
+    { type: 'transfer.reversed', aggregateId: reversedTransferId },
+  ];
+  const paymentEvents: PaymentEventResult[] = [];
+
+  for (const target of targets) {
+    const { rows } = await pool.query<{ event_id: string }>(
+      `SELECT event_id FROM outbox_events
+        WHERE aggregate_id = $1 AND event_type = $2
+        ORDER BY id LIMIT 1`,
+      [target.aggregateId, target.type],
+    );
+    const eventId = rows[0]?.event_id;
+    if (!eventId) throw new Error(`missing outbox event ${target.type}`);
+
+    await dispatchDueEvents(pool, {
+      webhookUrl: receiver.url,
+      secret: config.webhookSecret,
+      timeoutMs: 300,
+      baseDelayMs: 10,
+      maxAttempts: 6,
+      batchSize: 2,
+      maxDurationMs: 20_000,
+      eventIds: [eventId],
+    });
+
+    const { rows: outboxRows } = await pool.query<{ delivered_at: Date | null }>(
+      'SELECT delivered_at FROM outbox_events WHERE event_id = $1',
+      [eventId],
+    );
+    const { rows: deliveries } = await pool.query<{ outcome: string; http_status: number | null }>(
+      'SELECT outcome, http_status FROM webhook_deliveries WHERE event_id = $1 ORDER BY attempt',
+      [eventId],
+    );
+    const attempts = receiver.attempts.filter((attempt) => attempt.event_id === eventId);
+
+    paymentEvents.push({
+      event_type: target.type,
+      event_id: eventId,
+      attempt_numbers: attempts.map((attempt) => attempt.attempt),
+      outcomes: deliveries.map((delivery) => delivery.outcome),
+      http_statuses: deliveries.map((delivery) => delivery.http_status),
+      signature_valid: attempts.every((attempt) => attempt.signature_valid),
+      delivered: (outboxRows[0]?.delivered_at ?? null) !== null,
+      effect_minor: receiver.effects.get(eventId) ?? null,
+    });
+  }
+
+  const paymentChaosOk = paymentEvents.every(
+    (event) =>
+      event.signature_valid &&
+      event.attempt_numbers.join(',') === '1,2,3,4' &&
+      event.outcomes.join(',') === 'http_error,timeout,connection_error,succeeded' &&
+      event.delivered &&
+      event.effect_minor !== null,
+  );
+  check(
+    'new event types delivered through 500, timeout, lost response and success with valid signatures',
+    paymentChaosOk,
+    paymentEvents.map((event) => `${event.event_type}:${event.outcomes.join('|')}`).join(' ; '),
+  );
+
+  // Forced duplicate delivery of the refund event: the receiver must dedupe by
+  // event id, so the applied effects cannot grow.
+  const refundEvent = paymentEvents.find((event) => event.event_type === 'transfer.refunded')!;
+  const effectsBeforeReplay = receiver.totalEffectsMinor;
+  receiver.setMode('always_ok');
+  await pool.query(
+    `UPDATE outbox_events SET delivered_at = NULL, attempts = 0, available_at = now()
+      WHERE event_id = $1`,
+    [refundEvent.event_id],
+  );
+  const replay = await dispatchDueEvents(pool, {
+    webhookUrl: receiver.url,
+    secret: config.webhookSecret,
+    timeoutMs: 500,
+    baseDelayMs: 10,
+    maxAttempts: 3,
+    batchSize: 2,
+    maxDurationMs: 10_000,
+    eventIds: [refundEvent.event_id],
+  });
+  const duplicateDeduped =
+    replay.delivered === 1 && receiver.totalEffectsMinor === effectsBeforeReplay;
+  check(
+    'a forced duplicate delivery of transfer.refunded did not apply it twice',
+    duplicateDeduped,
+    `effects ${effectsBeforeReplay} -> ${receiver.totalEffectsMinor}; redelivered=${replay.delivered}`,
+  );
+
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const payload = {
     run_id: runId,
@@ -124,6 +299,12 @@ try {
       exhausted: dispatch.exhausted,
     },
     reconciliation: report.totals,
+    payments_phase: {
+      description:
+        'Each event was dispatched alone so its own attempt counter walked 500, timeout, lost response and success.',
+      events: paymentEvents,
+      duplicate_delivery_deduped: duplicateDeduped,
+    },
     checks,
     ok: checks.every((entry) => entry.ok),
   };
@@ -146,6 +327,19 @@ try {
     `Receiver applied ${receiver.effects.size} unique event(s), total ${receiver.totalEffectsMinor} minor units. Ledger transfer amount: ${amountMinor} minor units.`,
     '',
     `Reconciliation after chaos: matched ${report.totals.matched}, missing_in_feed ${report.totals.missing_in_feed}, missing_in_ledger ${report.totals.missing_in_ledger}, duplicated ${report.totals.duplicated}, difference ${report.totals.difference_minor} minor units.`,
+    '',
+    '## Events added with holds, captures, refunds and reversals',
+    '',
+    'Each event below was dispatched on its own, so its own attempt counter walked the hostile receiver: attempt 1 returned 500, attempt 2 timed out, attempt 3 applied the effect and then destroyed the socket, attempt 4 succeeded.',
+    '',
+    '| Event type | Attempts | Outcomes | HTTP statuses | Signature valid | Receiver effect (minor) | Outbox delivered |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    ...paymentEvents.map(
+      (event) =>
+        `| ${event.event_type} | ${event.attempt_numbers.join(', ')} | ${event.outcomes.join(', ')} | ${event.http_statuses.map((status) => status ?? 'none').join(', ')} | ${event.signature_valid} | ${event.effect_minor ?? 'none'} | ${event.delivered} |`,
+    ),
+    '',
+    `A forced duplicate delivery of \`transfer.refunded\` left the receiver's applied total at ${receiver.totalEffectsMinor} minor units (deduped by event id), so delivery is at-least-once and the effect stays exactly-once.`,
     '',
     `Verdict: ${payload.ok ? 'all checks passed' : 'CHECKS FAILED'}.`,
     '',
