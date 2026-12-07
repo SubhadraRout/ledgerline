@@ -426,7 +426,7 @@ npm run benchmark             # autocannon against a running API
 | `test/reconcile.test.ts` | Matched, missing, duplicated, mismatched and orphaned provider events, report files |
 | `test/migrate.test.ts` | Fresh-schema migration, idempotent re-run, unsafe schema name rejection |
 
-[.github/workflows/ci.yml](../.github/workflows/ci.yml) lives at the repository root (the project is in `ledgerline/`) and runs on every push to `main` and every pull request: `npm ci`, lint, typecheck, create the test database with [scripts/create-test-db.mjs](scripts/create-test-db.mjs), `npm run db:migrate`, `npm run test:coverage` and `npm run build` against a `postgres:16.6-bookworm` service container, then uploads the coverage report. Every step's command was run locally against this repository's PostgreSQL; the workflow itself has not been executed on a GitHub runner because this environment has no credentials.
+[.github/workflows/ci.yml](../.github/workflows/ci.yml) lives at the repository root (the project is in `ledgerline/`) and runs on every push to `main` and every pull request: `npm ci`, lint, typecheck, create the test database with [scripts/create-test-db.mjs](scripts/create-test-db.mjs), `npm run db:migrate`, `npm run test:coverage` and `npm run build` against a `postgres:16.6-bookworm` service container, then uploads the coverage report. Every step's command was run locally against this repository's PostgreSQL; the workflow has not yet run on a GitHub-hosted runner.
 
 ## Measured benchmarks
 
