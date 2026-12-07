@@ -1,15 +1,15 @@
 # Webhook chaos report
 
-Run `mxdmygic_f5773d` at 2026-12-07T19:00:49.763Z. One transfer of 1000 minor units, delivered to a receiver that deliberately fails.
+Run `mxdnwoin_e81ae0` at 2026-12-07T19:27:26.335Z. One transfer of 1000 minor units, delivered to a receiver that deliberately fails.
 
 | Attempt | Outcome recorded by the outbox | HTTP status | Duration (ms) | Receiver signature valid |
 | --- | --- | --- | --- | --- |
 | 1 | http_error | 500 | 4 | true |
-| 2 | timeout | none | 304 | true |
-| 3 | connection_error | none | 4 | true |
-| 4 | succeeded | 200 | 4 | true |
+| 2 | timeout | none | 305 | true |
+| 3 | connection_error | none | 3 | true |
+| 4 | succeeded | 200 | 3 | true |
 
-Receiver applied 6 unique event(s) across both phases, total 5900 minor units. The phase-1 transfer was 1000 minor units; the rest are the hold, capture, refund and reversal events below.
+Receiver applied 6 unique event(s) totalling 5900 minor units: the phase-1 transfer (1000) plus the hold, capture, refund and reversal events below.
 
 Reconciliation after chaos: matched 1, missing_in_feed 0, missing_in_ledger 0, duplicated 0, difference 0 minor units.
 

@@ -324,7 +324,7 @@ try {
       return `| ${delivery.attempt} | ${delivery.outcome} | ${delivery.http_status ?? 'none'} | ${delivery.duration_ms} | ${attempt?.signature_valid ?? true} |`;
     }),
     '',
-    `Receiver applied ${receiver.effects.size} unique event(s) across both phases, total ${receiver.totalEffectsMinor} minor units. The phase-1 transfer was ${amountMinor} minor units; the rest are the hold, capture, refund and reversal events below.`,
+    `Receiver applied ${receiver.effects.size} unique event(s) totalling ${receiver.totalEffectsMinor} minor units: the phase-1 transfer (${amountMinor}) plus the hold, capture, refund and reversal events below.`,
     '',
     `Reconciliation after chaos: matched ${report.totals.matched}, missing_in_feed ${report.totals.missing_in_feed}, missing_in_ledger ${report.totals.missing_in_ledger}, duplicated ${report.totals.duplicated}, difference ${report.totals.difference_minor} minor units.`,
     '',
