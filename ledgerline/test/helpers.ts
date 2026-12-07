@@ -62,6 +62,29 @@ export async function createAccountViaApi(
   return body;
 }
 
+export interface JsonResponse<T> {
+  status: number;
+  body: T;
+  headers: Headers;
+}
+
+/** POST JSON with an optional Idempotency-Key and return status, body and headers. */
+export async function postJson<T>(
+  baseUrl: string,
+  path: string,
+  body: unknown,
+  idempotencyKey?: string,
+): Promise<JsonResponse<T>> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: (await response.json()) as T, headers: response.headers };
+}
+
 export interface TransferResponse {
   status: number;
   body: {

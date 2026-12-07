@@ -14,17 +14,22 @@ export async function ensureAccount(
     code: string;
     currency: string;
     balance_minor: string;
+    reserved_minor: string;
     overdraft_allowed_minor: string;
     created_at: Date;
     updated_at: Date;
   }>('SELECT * FROM accounts WHERE code = $1', [input.code]);
   if (rows[0]) {
+    const balance = BigInt(rows[0].balance_minor);
+    const reserved = BigInt(rows[0].reserved_minor ?? '0');
     return {
       id: rows[0].id,
       code: rows[0].code,
       currency: rows[0].currency.trim(),
-      balance_minor: Number(rows[0].balance_minor),
+      balance_minor: Number(balance),
       balance_display: `${rows[0].balance_minor} ${rows[0].currency.trim()}`,
+      reserved_minor: Number(reserved),
+      available_minor: Number(balance + BigInt(rows[0].overdraft_allowed_minor) - reserved),
       overdraft_allowed_minor: Number(rows[0].overdraft_allowed_minor),
       created_at: rows[0].created_at.toISOString(),
       updated_at: rows[0].updated_at.toISOString(),

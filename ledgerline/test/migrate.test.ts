@@ -19,28 +19,31 @@ afterAll(async () => {
 describe('migrations', () => {
   it('applies every migration to a fresh schema and is idempotent on re-run', async () => {
     const first = await migrate(pool, { schema });
-    expect(first.applied).toEqual(['001_init.sql', '002_provider_feed.sql']);
+    expect(first.applied).toEqual(['001_init.sql', '002_provider_feed.sql', '003_payments.sql']);
     expect(first.skipped).toEqual([]);
 
     const second = await migrate(pool, { schema });
     expect(second.applied).toEqual([]);
-    expect(second.skipped).toEqual(['001_init.sql', '002_provider_feed.sql']);
+    expect(second.skipped).toEqual(['001_init.sql', '002_provider_feed.sql', '003_payments.sql']);
 
     const { rows } = await pool.query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
         WHERE table_schema = $1
           AND table_name IN ('accounts', 'transfers', 'journal_entries', 'postings',
-                             'idempotency_keys', 'outbox_events', 'webhook_deliveries', 'provider_events')
+                             'idempotency_keys', 'outbox_events', 'webhook_deliveries', 'provider_events',
+                             'authorizations', 'refunds')
         ORDER BY table_name`,
       [schema],
     );
     expect(rows.map((row) => row.table_name)).toEqual([
       'accounts',
+      'authorizations',
       'idempotency_keys',
       'journal_entries',
       'outbox_events',
       'postings',
       'provider_events',
+      'refunds',
       'transfers',
       'webhook_deliveries',
     ]);

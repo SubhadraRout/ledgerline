@@ -23,6 +23,7 @@
     "db:reset": "tsx src/cli/reset.ts",
     "idempotency:cleanup": "tsx src/cli/cleanup-idempotency.ts",
     "outbox:dispatch": "tsx src/cli/dispatch-outbox.ts",
+    "authorizations:expire": "tsx src/cli/expire-authorizations.ts",
     "reconcile": "tsx src/cli/reconcile.ts",
     "benchmark": "node scripts/benchmark.mjs",
     "chaos:receiver": "tsx scripts/chaos-receiver.ts",

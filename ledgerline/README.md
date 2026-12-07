@@ -1,6 +1,6 @@
 # Ledgerline
 
-An idempotent double-entry payments ledger API in TypeScript, PostgreSQL 16 and Fastify. It moves money with exactly-once semantics: retries and concurrent duplicates create exactly one transfer, every journal entry is balanced in the database, every money movement emits one signed webhook from a transactional outbox, and a reconciliation job compares the ledger with an external provider feed.
+An idempotent double-entry payments ledger API in TypeScript, PostgreSQL 16 and Fastify. It moves money with exactly-once semantics: retries and concurrent duplicates create exactly one transfer, every journal entry is balanced in the database, every money movement emits one signed webhook from a transactional outbox, and a reconciliation job compares the ledger with an external provider feed. Payments can be authorized (money held, not moved), partially or fully captured, voided, refunded in parts, or reversed in full — and undoing money that has already moved is always a new compensating entry, never an edit.
 
 This repository exists to demonstrate the primitives behind a payments API — idempotency keys, serialisable transactions, double-entry invariants, at-least-once webhook delivery with receiver-side dedupe, and reconciliation — with real tests, real concurrency, real failure injection and numbers measured on the machine that wrote them.
 
@@ -10,12 +10,15 @@ Every figure below came from an actual run on this repository, on a 2 vCPU / 4 G
 
 | Check | Result |
 | --- | --- |
-| Test suite | 48 tests in 8 files, 48 passed, 0 failed |
-| Coverage | 86.17% statements, 88.97% lines, 74.34% branches, 84.70% functions |
+| Test suite | 72 tests in 10 files, 72 passed, 0 failed |
+| Coverage | 89.48% statements, 92.06% lines, 76.04% branches, 92.30% functions |
+| Refund concurrency | 10 parallel 3.00 refunds on a 10.00 transfer: 3 committed (9.00), 7 refused for exceeding the unrefunded amount, 0.00 left refundable |
+| Capture concurrency | 5 parallel 3.00 captures on a 10.00 authorization: 3 committed (9.00), 2 refused, 1.00 still held |
 | Concurrency, 50 funded units | 100 parallel 1.00 transfers against a 50.00 balance: 50 committed, 50 refused with 402, final balances 0.00 and 50.00 |
 | Concurrency, fully funded | 100 parallel transfers: 100 committed, 0 refused, final balances 0.00 and 100.00, 100 transfer rows |
 | Idempotency | 20 concurrent identical requests: 20 responses with the same transfer id, 19 replays, 1 transfer row |
 | Webhook chaos | 4 delivery attempts (500, timeout, lost response, success), 1 applied effect, ledger and provider feed matched |
+| Payments demo | 60.00 authorization captured in 25.00 + 35.00, 5.00 hold voided, 40.00 refunded in 15.00 + 25.00, 20.00 reversed, 7.00 hold expired and released |
 | Load test | 98 requests/second, p50 285 ms, p99 3424 ms, 0.564% error rate |
 | Reconciliation demo | 5 ledger transfers, 6 provider events, 2 duplicated, 2 missing from feed, 1 missing from ledger, 1 amount mismatch |
 
@@ -34,7 +37,10 @@ Ledgerline answers all three with mechanisms that hold at the database, not just
 - idempotency records keyed by route and key, written in the same transaction as the money, with a fingerprint to reject key reuse;
 - `SERIALIZABLE` transactions plus deterministic row locks plus an overdraft condition inside the `UPDATE` predicate, so a stale read can never authorise a debit;
 - a transactional outbox plus HMAC-signed webhooks plus a receiver-side dedupe key, so delivery is at-least-once and the effect is exactly-once;
-- database constraint triggers that abort a commit if an entry is unbalanced, a posting is negative, a currency does not match its account, or a cached balance drifts from its posting stream.
+- database constraint triggers that abort a commit if an entry is unbalanced, a posting is negative, a currency does not match its account, a cached balance drifts from its posting stream, or refunds of a transfer exceed the transfer amount;
+- holds that live outside the posting stream, so an authorization reserves spendable balance without creating an entry, and a capture is the only moment money moves.
+
+Undoing a payment has two different answers depending on whether the money moved: release a hold (nothing is posted, because nothing happened), or post a compensating entry that mirrors the original (posted history is never edited or deleted).
 
 ## Architecture
 
@@ -44,9 +50,13 @@ flowchart LR
   API -->|"claim key"| Idem[(idempotency_keys)]
   API -->|"SERIALIZABLE transaction"| PG[(PostgreSQL 16)]
   PG --> Accounts[(accounts)]
+  PG --> Auth[(authorizations<br/>+ held balance)]
   PG --> Entries[(journal_entries)]
   PG --> Postings[(postings)]
+  PG --> Refunds[(refunds)]
   PG --> Outbox[(outbox_events)]
+  API -->|"authorize / capture / void"| Auth
+  API -->|"refund / reverse"| Refunds
   API -->|"201 + stored response<br/>same commit"| Client
   Dispatcher["Outbox dispatcher<br/>src/outbox.ts"] -->|"claim with FOR UPDATE SKIP LOCKED"| Outbox
   Dispatcher -->|"POST + HMAC-SHA256 signature"| Receiver["Webhook receiver<br/>dedupes on event id"]
@@ -65,9 +75,11 @@ All money is `bigint` minor units plus an ISO-4217 currency. There is no floatin
 
 | Table | Purpose | Key constraints |
 | --- | --- | --- |
-| `accounts` | Customer balances, one currency each | `balance_minor >= -overdraft_allowed_minor`, unique `code` |
+| `accounts` | Customer balances, one currency each | `balance_minor >= -overdraft_allowed_minor`, `reserved_minor >= 0`, `balance_minor - reserved_minor >= -overdraft_allowed_minor`, unique `code` |
 | `transfers` | One money movement | `amount_minor > 0`, sender and receiver differ, unique partial index on `idempotency_key` |
-| `journal_entries` | The accounting entry for a transfer | one entry per transfer, unique `transfer_id` |
+| `authorizations` | A hold that can be captured, voided or expired | `captured_minor <= amount_minor`, payer and merchant differ, status lifecycle check |
+| `refunds` | One compensating movement against a transfer | `amount_minor > 0`, at most one reversal per transfer, unique `idempotency_key` |
+| `journal_entries` | The accounting entry for a transfer or a refund | exactly one of `transfer_id` and `refund_id` is set, each unique |
 | `postings` | Debit and credit lines | `amount_minor > 0`, `direction IN (debit, credit)`, currency equals account currency |
 | `idempotency_keys` | Stored responses per route and key | primary key `(route, key)`, request fingerprint, TTL |
 | `outbox_events` | Events written with the transfer | `event_id` unique, lease via `available_at`, attempt counter |
@@ -76,11 +88,14 @@ All money is `bigint` minor units plus an ISO-4217 currency. There is no floatin
 
 Customer accounts are credit-normal liability accounts: money owed to the customer increases on `credit` and decreases on `debit`. A transfer from Alice to Bob therefore debits Alice and credits Bob, and `balance_minor = sum(credits) - sum(debits)`.
 
-Three deferred constraint triggers in [migrations/001_init.sql](migrations/001_init.sql) enforce the invariants at `COMMIT`:
+Four deferred constraint triggers — three in [migrations/001_init.sql](migrations/001_init.sql), the refund cap in [migrations/003_payments.sql](migrations/003_payments.sql) — enforce the invariants at `COMMIT`:
 
 - `postings_entry_balanced` fails the commit if `sum(debits) != sum(credits)` for an entry, or if an entry mixes currencies.
 - `accounts_balance_matches_postings` fails the commit if `accounts.balance_minor` differs from that account's posting stream.
 - `postings_currency_matches_account` fails the commit if a posting's currency differs from its account's currency.
+- `refunds_within_transfer_amount` fails the commit if the refunds of one transfer sum to more than the transfer amount.
+
+Held money is deliberately outside that posting stream: `accounts.reserved_minor` is checked against the available balance by a row constraint, and the spendable figure (`balance + overdraft - reserved`) is what every debit predicate tests. An authorization therefore produces no journal entry, and no trigger has to know about holds.
 
 The application checks the balance invariant again in `assertBalanced` before insert. The database is the final authority; tests write corrupt rows directly and assert that `COMMIT` raises.
 
@@ -93,7 +108,13 @@ The application checks the balance invariant again in `assertBalanced` before in
 | `GET` | `/v1/accounts/:id/balance` | Current balance in minor units and display form |
 | `GET` | `/v1/accounts/:id/entries` | Journal entries with their postings, paginated by `limit` and `offset` |
 | `POST` | `/v1/transfers` | Move money atomically; requires `Idempotency-Key` |
-| `GET` | `/v1/transfers/:id` | One transfer with its postings and current balances |
+| `GET` | `/v1/transfers/:id` | One transfer with its postings, balances and refunded amount |
+| `POST` | `/v1/transfers/:id/refunds` | Refund part or all of a transfer as a compensating entry; requires `Idempotency-Key` |
+| `POST` | `/v1/transfers/:id/reversal` | Reverse an untouched transfer in full; requires `Idempotency-Key` |
+| `POST` | `/v1/authorizations` | Hold money on the payer for a merchant without moving it; requires `Idempotency-Key` |
+| `GET` | `/v1/authorizations/:id` | One authorization with captured and remaining amounts |
+| `POST` | `/v1/authorizations/:id/captures` | Capture part or all of a hold, posting a real transfer; requires `Idempotency-Key` |
+| `POST` | `/v1/authorizations/:id/void` | Release whatever is still held; requires `Idempotency-Key` |
 
 ### curl walkthrough
 
@@ -147,7 +168,7 @@ curl -s "http://127.0.0.1:3000/v1/accounts/$ALICE_ID/entries?limit=2"
 #   {"direction":"credit","amount_minor":3088,...}],"net_amount_minor":-3088}, ...]}
 ```
 
-The API answers with `400` for a missing `Idempotency-Key`, `400` for fractional amounts, `402` for insufficient funds, `404` for unknown accounts, `409` for key reuse and in-progress keys, `422` for currency mismatch or a self-transfer, `503` when a serialisable transaction exhausts its retry budget, and `500` never leaks SQL or connection details.
+The API answers with `400` for a missing `Idempotency-Key`, `400` for fractional amounts, `402` for insufficient funds or available balance, `404` for unknown accounts, transfers and authorizations, `409` for key reuse and in-progress keys, for a captured or voided authorization, for an expired authorization, and for a fully refunded transfer, `422` for currency mismatch, a self-transfer, a capture larger than the uncaptured amount or a refund larger than the unrefunded amount, `503` when a serialisable transaction exhausts its retry budget, and `500` never leaks SQL or connection details.
 
 ## Idempotency and exactly-once money movement
 
@@ -173,13 +194,13 @@ Inside the transaction, [src/ledger.ts](src/ledger.ts) locks both account rows i
 UPDATE accounts
    SET balance_minor = balance_minor - $2
  WHERE id = $1
-   AND balance_minor - $2 >= -overdraft_allowed_minor
+   AND balance_minor - reserved_minor - $2 >= -overdraft_allowed_minor
 RETURNING balance_minor
 ```
 
 Why this combination:
 
-- The **conditional update** makes the overdraft rule a property of the row lock, not of a read-then-write window. Two concurrent debits cannot both pass a stale check, even if isolation were weakened.
+- The **conditional update** makes the overdraft rule a property of the row lock, not of a read-then-write window. Two concurrent debits cannot both pass a stale check, even if isolation were weakened, and `reserved_minor` is subtracted in the predicate so a debit cannot touch money that is held for a capture.
 - **Deterministic locking** removes deadlocks by construction and keeps the serialisable machinery from having to abort large numbers of conflicting transactions.
 - **SERIALIZABLE** is the safety net for everything the locks do not cover (future read-then-write logic, multi-row invariants), and PostgreSQL's SSI aborts rather than returning a wrong answer.
 - **Bounded retries with full jitter** were necessary in practice: with lockstep backoff, 5 of 100 requests exhausted their budget; after switching to random delays across an exponential window, 100 of 100 committed and the run got faster (3.36 s to 1.48 s on the same machine).
@@ -194,6 +215,72 @@ Measured results, printed by the tests themselves:
 ```
 
 The tests then assert what the numbers cannot fake: no account below its allowed floor, every journal entry in the database nets to zero, every materialised balance equals its posting stream, and the number of transfer rows equals the number of successful requests.
+
+## Holds, captures, refunds and reversals
+
+Two questions sit behind "undo that payment":
+
+1. **Did the money move?** If not, the correct operation is to release a **hold**. Nothing is posted, because nothing happened.
+2. **Did the money move?** If it did, the correct operation is a **compensating entry**. The original entry is never edited or deleted; a second entry mirrors it.
+
+### Holds: reserved balance outside the posting stream
+
+`POST /v1/authorizations` reserves money on the payer instead of moving it. `accounts.reserved_minor` is not part of the posting stream, so `balance_minor` still equals the sum of the account's postings exactly and the double-entry triggers stay satisfied. What changes is how much is spendable: **available = balance + overdraft_allowed − reserved**. Every debit predicate in the codebase tests that figure, which is what stops a hold from being spent twice.
+
+```json
+{"id":"432d1ceb-...","status":"authorized","amount_minor":6000,"captured_minor":0,
+ "remaining_minor":6000,"account_balance_minor":10000,"account_reserved_minor":6000,...}
+
+{"account_id":"3b0118f2-...","balance_minor":10000,"balance_display":"100.00 USD",
+ "reserved_minor":6000,"available_minor":4000,"overdraft_allowed_minor":0,...}
+```
+
+A capture is where money finally moves. It releases the captured portion of the hold and posts a normal transfer from payer to merchant in the same transaction, so the two can never diverge. Captures may be partial and repeated, and the authorization only becomes `captured` when nothing is left:
+
+```json
+{"authorization":{"status":"authorized","captured_minor":2500,"remaining_minor":3500,
+                  "account_reserved_minor":3500},
+ "transfer":{"id":"9804e291-...","amount_minor":2500}}
+
+{"status":"captured","captured_minor":6000,"remaining_minor":0,"account_reserved_minor":0}
+
+{"error":{"type":"invalid_request_error","code":"authorization_not_capturable",
+  "message":"this authorization has been captured in full"}}
+```
+
+Voiding releases whatever is still held and posts nothing: a 5.00 hold that was never captured leaves `account_reserved_minor: 0` and an unchanged balance. An authorization that passes its `expires_at` can no longer be captured (`409 authorization_expired`), and `npm run authorizations:expire` releases the hold — the run below released 700 minor units and moved the payer from `available_minor: 3300` back to `4000`:
+
+```json
+{"expired":1,"released_minor":700,"authorization_ids":["52c88ef2-..."]}
+```
+
+### Refunds and reversals: compensating entries
+
+`POST /v1/transfers/:id/refunds` posts a new entry that is the mirror image of the original — debit the account that was credited, credit the account that was debited — and records a `refunds` row so the cap is enforced. A refund with no `amount_minor` refunds the remainder; `POST /v1/transfers/:id/reversal` is the exact-undo form and is allowed only once, only in full, and only while no partial refund exists.
+
+```json
+{"kind":"refund","amount_minor":1500,"refunded_total_minor":1500,
+ "refundable_minor":2500,"entry_id":"d4bae4b4-..."}
+{"kind":"refund","amount_minor":2500,"refundable_minor":0}
+{"kind":"reversal","amount_minor":2000,"refundable_minor":0}
+```
+
+Three rules keep this honest:
+
+- **The cap is in the database.** A deferred trigger aborts the commit if one transfer's refunds exceed its amount, so a lost race cannot mint money even if application code is wrong. The API checks first and answers `422 refund_exceeds_transfer`; the test suite also inserts an over-refund directly in SQL and asserts that `COMMIT` raises.
+- **Refunds obey holds and balances.** The refunding account must have the money available; `402 insufficient_funds` comes back when the recipient already spent it or it is held for another capture. This is why a refund is not unconditional in this model, and the limitation is stated below.
+- **Posted history is append-only.** The refund creates its own `journal_entries` row with `refund_id` set and `transfer_id` null, linked by an XOR check. `GET /v1/accounts/:id/entries` shows both sides of the story: `net_amount_minor: -2000` for the transfer, `+2000` for the reversal that follows it, and `+2500` for the refund above it.
+
+Measured by the tests themselves:
+
+```json
+{"scenario":"10 concurrent 300 refunds on a 1000 transfer","byStatus":{"201":3,"422":7}}
+{"scenario":"5 concurrent 300 captures on a 1000 authorization","byStatus":{"201":3,"422":2}}
+```
+
+Ten concurrent refunds of 300 on a 1000 transfer move exactly 900 and leave 100 refundable; five concurrent captures of 300 on a 1000 authorization capture exactly 900 and leave 100 held. Both are enforced by the same mechanisms as transfers — `SERIALIZABLE`, ascending-id account locks, plus the transfer row (refunds) or authorization row (captures) locked with `FOR UPDATE` — and both suites then assert that every entry nets to zero, every materialised balance equals its posting stream, and no account is below its floor.
+
+[scripts/payments-demo.sh](scripts/payments-demo.sh) runs the whole flow end to end against a live API; every figure in this section is quoted from its output.
 
 ## Webhooks: outbox, signatures and the chaos test
 
@@ -281,6 +368,7 @@ Any other variable in [.env.example](.env.example) has a working default: port, 
 ```bash
 npm run dev                   # tsx watch src/server.ts on PORT, default 3000
 bash scripts/demo.sh          # accounts, funding, replay, 409, 402, entries, reconcile, cleanup
+bash scripts/payments-demo.sh # authorize, partial capture, void, refund, reversal, expiry
 ```
 
 For production-style execution:
@@ -301,7 +389,7 @@ npm test                      # Vitest against the real PostgreSQL in TEST_DATAB
 npm run test:coverage
 ```
 
-The suite migrates `TEST_DATABASE_URL` automatically, runs eight files sequentially, and needs no mocks for the database. `fileParallelism` is off on purpose: the concurrency and reconciliation tests assert exact balances.
+The suite migrates `TEST_DATABASE_URL` automatically, runs ten files sequentially, and needs no mocks for the database. `fileParallelism` is off on purpose: the concurrency and reconciliation tests assert exact balances.
 
 ### 5. Webhooks, load and reconciliation jobs
 
@@ -312,6 +400,7 @@ npm run chaos:receiver        # standalone hostile receiver on port 4000, useful
 npm run reconcile             # write reports/reconciliation-*.json and docs/reconciliation-report.md
 npm run reconcile -- --inject-demo-anomalies
 npm run idempotency:cleanup   # delete expired idempotency keys
+npm run authorizations:expire # release holds whose authorization window passed
 npm run benchmark             # autocannon against a running API
 ```
 
@@ -319,7 +408,7 @@ npm run benchmark             # autocannon against a running API
 
 ## Tests and continuous integration
 
-48 tests across eight files:
+72 tests across ten files:
 
 | File | Covers |
 | --- | --- |
@@ -327,6 +416,8 @@ npm run benchmark             # autocannon against a running API
 | `test/signature.test.ts` | HMAC signing, tampering, wrong secret, timestamp tolerance, request fingerprinting |
 | `test/ledger.test.ts` | Transfers, balances, entries, overdraft, currency mismatch, idempotency header, and direct SQL attempts to break each database invariant |
 | `test/idempotency.test.ts` | Sequential replay, key reuse 409, 20-way concurrent duplicates, stored 402, TTL cleanup |
+| `test/refunds.test.ts` | Full and partial refunds, mirror-image postings, the DB refund cap, holds and spent money blocking refunds, idempotent refunds, 10-way refund contention, reversal rules |
+| `test/authorizations.test.ts` | Holds without entries, available-balance refusal, a hold blocking a spend, partial and full captures, void after partial capture, expiry plus the release job, idempotent capture, 5-way capture contention, a capture refunded afterwards |
 | `test/concurrency.test.ts` | 100 parallel transfers with exact final balances, no negative accounts, no unbalanced entries, no balance drift |
 | `test/webhooks.test.ts` | Chaos delivery, attempt log, signature validity, receiver dedupe, forced duplicate delivery, reconciliation after chaos |
 | `test/reconcile.test.ts` | Matched, missing, duplicated, mismatched and orphaned provider events, report files |
@@ -364,7 +455,10 @@ Throughput is bounded by write serialisation on two hot account rows, not by HTT
 - 11 of 1952 requests under 50-way contention returned `503`; the correct client behaviour is to retry with the same `Idempotency-Key`, which the API makes safe. A production system would also add account-level sharding or a command queue to raise throughput.
 - `SERIALIZABLE` with a hot-row lock serialises writes per account pair, so throughput scales with account partitioning rather than with CPUs alone.
 - The local PostgreSQL cluster used for development has fsync on but no streaming replica, failover or backup policy. Docker Compose data lives in a named volume, not a managed database.
-- Reconciliation compares by transfer identifier and amount. It does not match on provider-side settlement dates or fees, and it writes files rather than rows to a warehouse.
+- Reconciliation compares by transfer identifier and amount. It does not match on provider-side settlement dates or fees, refunds are not part of the provider feed comparison, and it writes files rather than rows to a warehouse.
+- A refund empties a real balance, so a merchant who already spent the money cannot refund until the balance is topped up or an overdraft is allowed. Real processors usually run a receivable/negative-balance model instead; this model refuses rather than silently going negative, which is the safer default for a demo but a product decision.
+- Authorizations expire lazily: capture refuses an expired hold and `npm run authorizations:expire` releases it. There is no built-in scheduler or expiry webhook, so a production deployment would run that CLI from cron.
+- A capture posts a normal transfer, so it inherits the transfer's limits: one currency, no fees, no separate settlement date.
 
 ## Author
 

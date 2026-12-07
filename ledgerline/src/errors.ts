@@ -9,6 +9,15 @@ export type ErrorCode =
   | 'insufficient_funds'
   | 'currency_mismatch'
   | 'invalid_transfer'
+  | 'authorization_not_found'
+  | 'authorization_expired'
+  | 'authorization_not_capturable'
+  | 'capture_exceeds_authorization'
+  | 'invalid_authorization'
+  | 'transfer_fully_refunded'
+  | 'refund_exceeds_transfer'
+  | 'refund_not_possible'
+  | 'invalid_refund'
   | 'serialization_conflict'
   | 'internal_error';
 
@@ -31,7 +40,14 @@ export class ApiError extends Error {
   }
 
   toJSON(): { error: { type: string; code: string; message: string; details?: Record<string, unknown> } } {
-    const type = this.statusCode >= 500 ? 'api_error' : this.statusCode === 409 ? 'idempotency_error' : 'invalid_request_error';
+    // Only idempotency conflicts use the dedicated error type; other 409s
+    // (a captured authorization, a fully refunded transfer) are request errors.
+    const type =
+      this.statusCode >= 500
+        ? 'api_error'
+        : this.code.startsWith('idempotency_')
+          ? 'idempotency_error'
+          : 'invalid_request_error';
     return {
       error: {
         type,

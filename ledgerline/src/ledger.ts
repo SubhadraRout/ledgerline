@@ -8,6 +8,8 @@ export interface AccountRow {
   code: string;
   currency: string;
   balance_minor: string;
+  /** Money promised to a future capture. Never part of the posting stream. */
+  reserved_minor: string;
   overdraft_allowed_minor: string;
   created_at: Date;
   updated_at: Date;
@@ -19,6 +21,8 @@ export interface AccountView {
   currency: string;
   balance_minor: number;
   balance_display: string;
+  reserved_minor: number;
+  available_minor: number;
   overdraft_allowed_minor: number;
   created_at: string;
   updated_at: string;
@@ -57,10 +61,12 @@ export interface TransferView {
   event_id: string;
   from_account_balance_minor: number;
   to_account_balance_minor: number;
+  refunded_minor: number;
+  refundable_minor: number;
   postings: PostingView[];
 }
 
-function assertBalanced(postings: { direction: 'debit' | 'credit'; amountMinor: bigint }[]): void {
+export function assertBalanced(postings: { direction: 'debit' | 'credit'; amountMinor: bigint }[]): void {
   if (postings.length < 2) {
     throw new Error('a journal entry needs at least two postings');
   }
@@ -88,12 +94,16 @@ function accountView(row: AccountRow): AccountView {
     exponent === 0
       ? `${negative ? '-' : ''}${digits} ${currency}`
       : `${negative ? '-' : ''}${digits.slice(0, -exponent)}.${digits.slice(-exponent)} ${currency}`;
+  const reserved = BigInt(row.reserved_minor ?? '0');
   return {
     id: row.id,
     code: row.code,
     currency,
     balance_minor: toJsonAmount(balance),
     balance_display: display,
+    reserved_minor: toJsonAmount(reserved),
+    // Spendable right now: the balance plus any allowed overdraft, minus holds.
+    available_minor: toJsonAmount(balance + BigInt(row.overdraft_allowed_minor) - reserved),
     overdraft_allowed_minor: Number(row.overdraft_allowed_minor),
     created_at: row.created_at.toISOString(),
     updated_at: row.updated_at.toISOString(),
@@ -108,7 +118,7 @@ export async function createAccount(
     const { rows } = await client.query<AccountRow>(
       `INSERT INTO accounts (code, currency, overdraft_allowed_minor)
        VALUES ($1, $2, $3)
-       RETURNING id, code, currency, balance_minor, overdraft_allowed_minor, created_at, updated_at`,
+       RETURNING id, code, currency, balance_minor, reserved_minor, overdraft_allowed_minor, created_at, updated_at`,
       [input.code, input.currency, (input.overdraftAllowedMinor ?? 0n).toString()],
     );
     if (!rows[0]) throw new Error('account insert returned no rows');
@@ -126,7 +136,7 @@ export async function getAccount(
   accountId: string,
 ): Promise<AccountView> {
   const { rows } = await client.query<AccountRow>(
-    `SELECT id, code, currency, balance_minor, overdraft_allowed_minor, created_at, updated_at
+    `SELECT id, code, currency, balance_minor, reserved_minor, overdraft_allowed_minor, created_at, updated_at
        FROM accounts WHERE id = $1`,
     [accountId],
   );
@@ -134,9 +144,54 @@ export async function getAccount(
   return accountView(rows[0]);
 }
 
+const ACCOUNT_COLUMNS = `id, code, currency, balance_minor, reserved_minor, overdraft_allowed_minor,
+  created_at, updated_at`;
+
+/**
+ * Lock account rows in ascending id order and return them by id.
+ *
+ * Every money path (transfers, refunds, authorizations, captures, voids) goes
+ * through this function, which is what makes the lock order global rather than
+ * per-module: two different operations can never deadlock each other.
+ */
+export async function lockAccounts(
+  client: pg.PoolClient,
+  accountIds: string[],
+): Promise<Map<string, AccountRow>> {
+  const { rows } = await client.query<AccountRow>(
+    `SELECT ${ACCOUNT_COLUMNS}
+       FROM accounts
+      WHERE id = ANY($1::uuid[])
+      ORDER BY id
+      FOR UPDATE`,
+    [accountIds],
+  );
+  const accounts = new Map(rows.map((row) => [row.id, row]));
+  for (const id of accountIds) {
+    if (!accounts.has(id)) {
+      throw new ApiError(404, 'account_not_found', `account ${id} does not exist`);
+    }
+  }
+  return accounts;
+}
+
+/** Read account rows for a response without taking locks. */
+export async function readBalances(
+  client: pg.Pool | pg.PoolClient,
+  accountIds: string[],
+): Promise<Map<string, AccountRow>> {
+  const { rows } = await client.query<AccountRow>(
+    `SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id = ANY($1::uuid[])`,
+    [accountIds],
+  );
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
 export interface EntryView {
   entry_id: string;
-  transfer_id: string;
+  /** Exactly one of transfer_id and refund_id is set: entries have one source. */
+  transfer_id: string | null;
+  refund_id: string | null;
   description: string;
   created_at: string;
   postings: PostingView[];
@@ -160,7 +215,8 @@ export async function listEntries(
 
   const { rows } = await client.query<{
     entry_id: string;
-    transfer_id: string;
+    transfer_id: string | null;
+    refund_id: string | null;
     description: string;
     created_at: Date;
     posting_id: string;
@@ -170,7 +226,7 @@ export async function listEntries(
     amount_minor: string;
     currency: string;
   }>(
-    `SELECT e.id AS entry_id, e.transfer_id, e.description, e.created_at,
+    `SELECT e.id AS entry_id, e.transfer_id, e.refund_id, e.description, e.created_at,
             p.id AS posting_id, p.account_id, a.code AS account_code,
             p.direction, p.amount_minor, p.currency
        FROM journal_entries e
@@ -195,6 +251,7 @@ export async function listEntries(
       entry = {
         entry_id: row.entry_id,
         transfer_id: row.transfer_id,
+        refund_id: row.refund_id,
         description: row.description,
         created_at: row.created_at.toISOString(),
         postings: [],
@@ -236,18 +293,9 @@ export async function executeTransfer(
   // Deterministic lock order (ascending account id) plus SERIALIZABLE
   // isolation: the explicit locks keep concurrency bounded and deadlock-free,
   // while SERIALIZABLE catches anything the locks do not cover.
-  const { rows: accounts } = await client.query<AccountRow>(
-    `SELECT id, code, currency, balance_minor, overdraft_allowed_minor, created_at, updated_at
-       FROM accounts
-      WHERE id = ANY($1::uuid[])
-      ORDER BY id
-      FOR UPDATE`,
-    [[input.fromAccountId, input.toAccountId]],
-  );
-  const from = accounts.find((row) => row.id === input.fromAccountId);
-  const to = accounts.find((row) => row.id === input.toAccountId);
-  if (!from) throw new ApiError(404, 'account_not_found', `account ${input.fromAccountId} does not exist`);
-  if (!to) throw new ApiError(404, 'account_not_found', `account ${input.toAccountId} does not exist`);
+  const accounts = await lockAccounts(client, [input.fromAccountId, input.toAccountId]);
+  const from = accounts.get(input.fromAccountId)!;
+  const to = accounts.get(input.toAccountId)!;
 
   const fromCurrency = from.currency.trim();
   const toCurrency = to.currency.trim();
@@ -264,28 +312,37 @@ export async function executeTransfer(
   // The overdraft rule lives in the UPDATE predicate, so it is evaluated
   // against the row's current value under the row lock: two concurrent debits
   // cannot both pass a stale check. SERIALIZABLE additionally protects the
-  // read-then-write shape of the whole transaction.
+  // read-then-write shape of the whole transaction. Money already held for a
+  // capture is excluded, so an authorization cannot be spent twice.
   const debit = await client.query<{ balance_minor: string }>(
     `UPDATE accounts
         SET balance_minor = balance_minor - $2
       WHERE id = $1
-        AND balance_minor - $2 >= -overdraft_allowed_minor
+        AND balance_minor - reserved_minor - $2 >= -overdraft_allowed_minor
       RETURNING balance_minor`,
     [input.fromAccountId, amount],
   );
   if (debit.rowCount === 0) {
-    const { rows } = await client.query<{ balance_minor: string; overdraft_allowed_minor: string }>(
-      'SELECT balance_minor, overdraft_allowed_minor FROM accounts WHERE id = $1',
+    const { rows } = await client.query<{
+      balance_minor: string;
+      reserved_minor: string;
+      overdraft_allowed_minor: string;
+    }>(
+      'SELECT balance_minor, reserved_minor, overdraft_allowed_minor FROM accounts WHERE id = $1',
       [input.fromAccountId],
     );
-    const available = BigInt(rows[0]?.balance_minor ?? '0') + BigInt(rows[0]?.overdraft_allowed_minor ?? '0');
+    const available =
+      BigInt(rows[0]?.balance_minor ?? '0') +
+      BigInt(rows[0]?.overdraft_allowed_minor ?? '0') -
+      BigInt(rows[0]?.reserved_minor ?? '0');
     throw new ApiError(
       402,
       'insufficient_funds',
       'the source account does not have enough available balance for this transfer',
       {
         account_id: input.fromAccountId,
-        available_minor: toJsonAmount(available),
+        available_minor: toJsonAmount(available > 0n ? available : 0n),
+        reserved_minor: toJsonAmount(BigInt(rows[0]?.reserved_minor ?? '0')),
         requested_minor: toJsonAmount(input.amountMinor),
       },
     );
@@ -382,6 +439,8 @@ export async function executeTransfer(
     event_id: eventId,
     from_account_balance_minor: toJsonAmount(fromBalance),
     to_account_balance_minor: toJsonAmount(toBalance),
+    refunded_minor: 0,
+    refundable_minor: toJsonAmount(input.amountMinor),
     postings: [
       {
         posting_id: 0,
@@ -450,6 +509,13 @@ export async function getTransfer(
   );
   const balanceOf = (id: string) => Number(balances.find((b) => b.id === id)?.balance_minor ?? '0');
 
+  const { rows: refundRows } = await client.query<{ amount_minor: string }>(
+    'SELECT amount_minor FROM refunds WHERE transfer_id = $1',
+    [transferId],
+  );
+  let refunded = 0n;
+  for (const refund of refundRows) refunded += BigInt(refund.amount_minor);
+
   return {
     id: row.id,
     status: 'posted',
@@ -464,6 +530,8 @@ export async function getTransfer(
     event_id: row.event_id,
     from_account_balance_minor: balanceOf(row.from_account_id),
     to_account_balance_minor: balanceOf(row.to_account_id),
+    refunded_minor: toJsonAmount(refunded),
+    refundable_minor: toJsonAmount(BigInt(row.amount_minor) - refunded),
     postings: postings.map((posting) => ({
       posting_id: Number(posting.id),
       account_id: posting.account_id,
